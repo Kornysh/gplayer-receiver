@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>G Player Receiver</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <!-- Google Cast Application Framework v3 -->
+  <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+
+  <style>
+    html, body {
+      margin: 0; padding: 0;
+      width: 100vw; height: 100vh;
+      background: #000;
+      overflow: hidden;
+      font-family: 'Roboto', 'Segoe UI', sans-serif;
+    }
+    cast-media-player {
+      --theme-hue: 210;
+      --progress-color: #4fc3f7;
+      --splash-image: none;
+      --splash-size: cover;
+      width: 100%;
+      height: 100%;
+    }
+    /* On-screen D-pad indicator — appears briefly whenever a press is captured
+       and sent to the sender. Purely diagnostic: confirms the receiver is
+       reading remote keys correctly, and shows which direction it detected. */
+    #dpad-indicator {
+      position: fixed;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%) scale(0.8);
+      background: rgba(0, 0, 0, 0.72);
+      color: #fff;
+      padding: 24px 40px;
+      border-radius: 12px;
+      font-size: 48px;
+      font-weight: 600;
+      letter-spacing: 2px;
+      opacity: 0;
+      transition: opacity 180ms ease-out, transform 180ms ease-out;
+      pointer-events: none;
+      z-index: 9999;
+      user-select: none;
+    }
+    #dpad-indicator.show {
+      opacity: 1;
+      transform: translate(-50%, -50%) scale(1);
+    }
+    /* Small status pill in the bottom-right so the user can confirm the
+       custom receiver actually loaded (helps distinguish from the DMR). */
+    #status-pill {
+      position: fixed;
+      bottom: 16px; right: 16px;
+      background: rgba(0, 0, 0, 0.55);
+      color: #4fc3f7;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 500;
+      letter-spacing: 0.5px;
+      opacity: 0.85;
+      pointer-events: none;
+      z-index: 9999;
+    }
+  </style>
+</head>
+<body>
+  <cast-media-player></cast-media-player>
+
+  <div id="dpad-indicator"></div>
+  <div id="status-pill">G Player</div>
+
+  <script>
+    'use strict';
+
+    // ────────────────────────────────────────────────────────────────────
+    // Custom D-pad channel
+    //
+    // The sender (Electron app) has always struggled to detect D-pad presses
+    // reliably because the Default Media Receiver on Sony BRAVIA emits an
+    // ambiguous "playback clock reset to 0" event on a seek — indistinguishable
+    // from a normal buffer underrun. By running our OWN receiver we can read
+    // the TV remote keys directly and forward each press to the sender with
+    // explicit direction, over a custom namespace.
+    //
+    // Namespace convention: reverse-DNS. Must be prefixed with "urn:x-cast:"
+    // and must match on both sides.
+    // ────────────────────────────────────────────────────────────────────
+    const DPAD_NAMESPACE = 'urn:x-cast:com.gplayer.remote';
+
+    const context = cast.framework.CastReceiverContext.getInstance();
+    const playerManager = context.getPlayerManager();
+
+    // ── Diagnostic indicator ──────────────────────────────────────────
+    const indicator = document.getElementById('dpad-indicator');
+    let indicatorHideTimer = null;
+    function flashIndicator(text) {
+      indicator.textContent = text;
+      indicator.classList.add('show');
+      if (indicatorHideTimer) clearTimeout(indicatorHideTimer);
+      indicatorHideTimer = setTimeout(() => {
+        indicator.classList.remove('show');
+      }, 700);
+    }
+
+    // ── Send a D-pad event to all connected senders ───────────────────
+    function sendDpad(dir, repeat) {
+      const message = {
+        type: 'DPAD',
+        dir: dir,           // 'fwd' or 'rew'
+        repeat: !!repeat,   // true for auto-repeat during hold
+        ts: Date.now(),
+      };
+      // Broadcast to all senders. In practice there's one sender (the
+      // Electron app), but the SDK requires a senderId — undefined means
+      // "broadcast".
+      try {
+        context.sendCustomMessage(DPAD_NAMESPACE, undefined, message);
+      } catch (e) {
+        console.error('sendCustomMessage failed:', e);
+      }
+      flashIndicator(dir === 'fwd' ? '▶▶ +10s' : '◀◀ −10s');
+    }
+
+    // ── Key event capture ──────────────────────────────────────────────
+    // We install the handler in the CAPTURE phase so it runs BEFORE the
+    // <cast-media-player> element's built-in key handling. Calling
+    // preventDefault + stopPropagation is what prevents CAF from doing its
+    // own seek (which is what triggers the ambiguous clock-reset signal
+    // on BRAVIA). Every FF/REW press becomes a clean custom-namespace
+    // message to the sender, and NOTHING happens on the receiver until
+    // the sender responds with a LOAD-reload.
+    //
+    // The keys we look for:
+    //   - "MediaFastForward" / "MediaTrackNext"  → forward
+    //   - "MediaRewind"      / "MediaTrackPrevious" → backward
+    //   - "ArrowRight" / "ArrowLeft"             → forward / backward
+    //     (Google TV remote's D-pad without a dedicated FF/REW button)
+    //
+    // Reference for keycodes on Cast:
+    //   https://developers.google.com/cast/docs/caf_receiver/customize_ux
+    function onKeyDown(e) {
+      let dir = null;
+      switch (e.key) {
+        case 'MediaFastForward':
+        case 'MediaTrackNext':
+        case 'ArrowRight':
+          dir = 'fwd';
+          break;
+        case 'MediaRewind':
+        case 'MediaTrackPrevious':
+        case 'ArrowLeft':
+          dir = 'rew';
+          break;
+      }
+      if (!dir) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // Fires once per press, and again for each OS-level auto-repeat
+      // during a hold. `e.repeat` distinguishes them — the sender can
+      // use it to decide whether to accelerate step size.
+      sendDpad(dir, e.repeat);
+    }
+    // `true` = capture phase → we run before <cast-media-player>.
+    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+
+    // ── Receiver ↔ sender optional inbound messages ───────────────────
+    // The sender can (optionally) send messages back to the receiver on
+    // the same namespace — e.g. to flash a custom indicator or to change
+    // step size. We accept them silently; no-op if we don't recognize.
+    context.addCustomMessageListener(DPAD_NAMESPACE, (event) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'INDICATOR' && typeof msg.text === 'string') {
+        flashIndicator(msg.text);
+      }
+    });
+
+    // ── System event logging (helps debugging on the TV) ──────────────
+    context.addEventListener(cast.framework.system.EventType.READY, () => {
+      console.log('[G Player Receiver] READY');
+    });
+    context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, (e) => {
+      console.log('[G Player Receiver] SENDER_CONNECTED', e.senderId);
+    });
+    context.addEventListener(cast.framework.system.EventType.SHUTDOWN, () => {
+      console.log('[G Player Receiver] SHUTDOWN');
+    });
+
+    // ── PlayerManager listeners for diagnostic logging ────────────────
+    playerManager.addEventListener(cast.framework.events.EventType.PLAYER_LOAD_COMPLETE, () => {
+      console.log('[G Player Receiver] PLAYER_LOAD_COMPLETE');
+    });
+    playerManager.addEventListener(cast.framework.events.EventType.ERROR, (e) => {
+      console.error('[G Player Receiver] ERROR', e);
+    });
+
+    // ── Start ──────────────────────────────────────────────────────────
+    // customNamespaces tells CAF to accept messages on our channel as JSON.
+    const options = new cast.framework.CastReceiverOptions();
+    options.customNamespaces = {
+      [DPAD_NAMESPACE]: cast.framework.system.MessageType.JSON,
+    };
+    // Keep the receiver alive during buffer underruns / brief network hiccups
+    // instead of tearing down the session (matches DMR behaviour).
+    options.disableIdleTimeout = true;
+
+    context.start(options);
+  </script>
+</body>
+</html>
